@@ -169,6 +169,231 @@ export function filterStripBrute(pre, height, rowSize, stripH, lvl, ctxBytes, sn
   return raw;
 }
 
+// Snap every contiguous filter-type transition boundary in `raw` to the exact optimal pixel row.
+export function snapRunBoundaries(pre, raw, height, rowSize, lvl = 4, ctxBytes = 32768, passes = 2) {
+  const rowFilter = new Uint8Array(height);
+  for (let y = 0; y < height; y++) rowFilter[y] = raw[y * rowSize];
+  const maxWin = Math.min(height, 128);
+  const winBuf = new Uint8Array(maxWin * rowSize);
+
+  for (let pass = 0; pass < passes; pass++) {
+    // Collect contiguous runs [start, end, filterType]
+    const runs = [];
+    let y = 0;
+    while (y < height) {
+      const f = rowFilter[y];
+      let y1 = y + 1;
+      while (y1 < height && rowFilter[y1] === f) y1++;
+      runs.push({ y0: y, y1, f });
+      y = y1;
+    }
+    if (runs.length <= 1) break;
+
+    let anyMoved = false;
+    const forward = (pass & 1) === 0;
+    const startIdx = forward ? 0 : runs.length - 2;
+    const endIdx = forward ? runs.length - 1 : -1;
+    const stepIdx = forward ? 1 : -1;
+
+    for (let r = startIdx; r !== endIdx; r += stepIdx) {
+      const a = runs[r], b = runs[r + 1];
+      if (a.f === b.f || a.y1 <= a.y0 || b.y1 <= b.y0) continue;
+      const cut = a.y1;
+      const maxShift = Math.min(32, Math.max(a.y1 - a.y0, b.y1 - b.y0));
+      const winStart = Math.max(a.y0, cut - Math.min(64, maxShift + 16));
+      const winEnd = Math.min(b.y1, cut + Math.min(64, maxShift + 16));
+      const winRows = winEnd - winStart;
+      if (winRows <= 1 || winRows > maxWin) continue;
+
+      const atStart = winStart * rowSize;
+      const before = raw.subarray(Math.max(0, atStart - ctxBytes), atStart);
+      const zOpts = before.length === 0 ? { level: lvl, memLevel: 9 } : { level: lvl, memLevel: 9, dictionary: before };
+
+      const evalSplit = (splitY) => {
+        const aBytes = (splitY - winStart) * rowSize;
+        const bBytes = (winEnd - splitY) * rowSize;
+        if (aBytes > 0) winBuf.set(pre[a.f].subarray(atStart, atStart + aBytes), 0);
+        if (bBytes > 0) winBuf.set(pre[b.f].subarray(splitY * rowSize, winEnd * rowSize), aBytes);
+        return deflateSync(winBuf.subarray(0, winRows * rowSize), zOpts).length;
+      };
+
+      const loLim = Math.max(a.y0, cut - maxShift);
+      const hiLim = Math.min(b.y1, cut + maxShift);
+      let bestY = cut;
+      let bestLen = evalSplit(cut);
+
+      const steps = maxShift >= 16 ? [8, 2, 1] : maxShift >= 6 ? [4, 1] : [1];
+      for (const step of steps) {
+        const sLo = step === steps[0] ? loLim : Math.max(loLim, bestY - step * 2);
+        const sHi = step === steps[0] ? hiLim : Math.min(hiLim, bestY + step * 2);
+        for (let cand = sLo; cand <= sHi; cand += step) {
+          if (cand === bestY) continue;
+          const len = evalSplit(cand);
+          if (len < bestLen) { bestLen = len; bestY = cand; }
+        }
+      }
+
+      if (bestY !== cut) {
+        anyMoved = true;
+        a.y1 = bestY;
+        b.y0 = bestY;
+        if (bestY > winStart) {
+          rowFilter.fill(a.f, winStart, bestY);
+          raw.set(pre[a.f].subarray(atStart, bestY * rowSize), atStart);
+        }
+        if (winEnd > bestY) {
+          rowFilter.fill(b.f, bestY, winEnd);
+          raw.set(pre[b.f].subarray(bestY * rowSize, winEnd * rowSize), bestY * rowSize);
+        }
+      }
+    }
+    if (!anyMoved) break;
+  }
+  return raw;
+}
+
+// 5-state Viterbi Strip DP carrying exact filtered dictionary tail per state + boundary snapping!
+export function filterViterbiStrip(pre, height, rowSize, stripH, lvl = 3, ctxBytes = 16384, beam = 3, snapPasses = 1) {
+  const numStrips = Math.ceil(height / stripH);
+  const dpCost = new Float64Array(5).fill(Infinity);
+  const nextCost = new Float64Array(5);
+  const backPtr = new Int8Array(numStrips * 5);
+  let dpTail = new Array(5);
+  const nextTail = new Array(5);
+  const rankIdx = [0, 1, 2, 3, 4];
+
+  for (let si = 0; si < numStrips; si++) {
+    const y0 = si * stripH;
+    const rows = Math.min(stripH, height - y0);
+    const at = y0 * rowSize;
+    const end = (y0 + rows) * rowSize;
+    const stripLen = end - at;
+
+    if (si === 0) {
+      const zOpts = { level: lvl, memLevel: 9 };
+      for (let t = 0; t < 5; t++) {
+        const sub = pre[t].subarray(at, end);
+        dpCost[t] = deflateSync(sub, zOpts).length - 6;
+        backPtr[t] = -1;
+        dpTail[t] = stripLen <= ctxBytes ? sub.slice() : sub.subarray(stripLen - ctxBytes).slice();
+      }
+      continue;
+    }
+
+    // Beam prune predecessor states to top `beam` cheapest states
+    rankIdx.sort((a, b) => dpCost[a] - dpCost[b] || a - b);
+    const activePrev = beam < 5 ? beam : 5;
+    const zOptsList = new Array(activePrev);
+    for (let pi = 0; pi < activePrev; pi++) {
+      const p = rankIdx[pi];
+      zOptsList[pi] = dpTail[p].length > 0
+        ? { level: lvl, memLevel: 9, dictionary: dpTail[p] }
+        : { level: lvl, memLevel: 9 };
+    }
+
+    for (let t = 0; t < 5; t++) {
+      const sub = pre[t].subarray(at, end);
+      let bestC = Infinity;
+      let bestP = rankIdx[0];
+      for (let pi = 0; pi < activePrev; pi++) {
+        const p = rankIdx[pi];
+        const c = dpCost[p] + (deflateSync(sub, zOptsList[pi]).length - 6);
+        if (c < bestC) { bestC = c; bestP = p; }
+      }
+      nextCost[t] = bestC;
+      backPtr[si * 5 + t] = bestP;
+      if (stripLen >= ctxBytes) {
+        nextTail[t] = sub.subarray(stripLen - ctxBytes).slice();
+      } else {
+        const prevT = dpTail[bestP];
+        const keepPrev = Math.min(prevT.length, ctxBytes - stripLen);
+        const tail = new Uint8Array(keepPrev + stripLen);
+        if (keepPrev > 0) tail.set(prevT.subarray(prevT.length - keepPrev), 0);
+        tail.set(sub, keepPrev);
+        nextTail[t] = tail;
+      }
+    }
+
+    for (let t = 0; t < 5; t++) {
+      dpCost[t] = nextCost[t];
+      dpTail[t] = nextTail[t];
+    }
+  }
+
+  let bestEnd = 0;
+  for (let t = 1; t < 5; t++) if (dpCost[t] < dpCost[bestEnd]) bestEnd = t;
+
+  const stripType = new Uint8Array(numStrips);
+  let cur = bestEnd;
+  for (let si = numStrips - 1; si >= 0; si--) {
+    stripType[si] = cur;
+    cur = backPtr[si * 5 + cur];
+  }
+
+  const raw = new Uint8Array(height * rowSize);
+  for (let si = 0; si < numStrips; si++) {
+    const y0 = si * stripH;
+    const rows = Math.min(stripH, height - y0);
+    const at = y0 * rowSize;
+    const end = (y0 + rows) * rowSize;
+    raw.set(pre[stripType[si]].subarray(at, end), at);
+  }
+
+  return snapPasses > 0 ? snapRunBoundaries(pre, raw, height, rowSize, 4, 32768, snapPasses) : raw;
+}
+
+// Multi-scale lookahead band refinement: accurately prices cross-row dictionary damage to downstream rows
+// before inserting or replacing a filter band [y0, y1), followed by exact 1-row transition snapping!
+export function filterLookaheadBands(pre, baseRaw, height, rowSize, scales = [32, 16, 8], lvl = 4, ctxBytes = 32768, fastStep = false, snapPasses = 1) {
+  const raw = baseRaw.slice();
+  const lookaheadRows = Math.min(16, Math.max(4, Math.ceil(32768 / rowSize)));
+  const maxWinRows = Math.min(height, Math.max(...scales) + lookaheadRows);
+  const winBuf = new Uint8Array(maxWinRows * rowSize);
+
+  for (let si = 0; si < scales.length; si++) {
+    const h = scales[si];
+    const step = fastStep ? h : Math.max(4, h >>> 1);
+    for (let y0 = 0; y0 < height; y0 += step) {
+      const y1 = Math.min(height, y0 + h);
+      const laEnd = Math.min(height, y1 + lookaheadRows);
+      const at0 = y0 * rowSize;
+      const at1 = y1 * rowSize;
+      const atLa = laEnd * rowSize;
+      const bandBytes = at1 - at0;
+      const tailBytes = atLa - at1;
+      const winBytes = atLa - at0;
+
+      // Check if all rows in [y0, y1) already share a single filter type
+      const f0 = raw[at0];
+      let uniform = true;
+      for (let y = y0 + 1; y < y1; y++) {
+        if (raw[y * rowSize] !== f0) { uniform = false; break; }
+      }
+
+      const before = raw.subarray(Math.max(0, at0 - ctxBytes), at0);
+      const zOpts = before.length === 0 ? { level: lvl, memLevel: 9 } : { level: lvl, memLevel: 9, dictionary: before };
+      const baseLen = deflateSync(raw.subarray(at0, atLa), zOpts).length;
+
+      if (tailBytes > 0) winBuf.set(raw.subarray(at1, atLa), bandBytes);
+      let bestT = -1;
+      let bestLen = baseLen - 1; // require strict net win >= 2 bytes to prevent churn
+
+      for (let t = 0; t < 5; t++) {
+        if (uniform && t === f0) continue;
+        winBuf.set(pre[t].subarray(at0, at1), 0);
+        const len = deflateSync(winBuf.subarray(0, winBytes), zOpts).length;
+        if (len < bestLen) { bestLen = len; bestT = t; }
+      }
+
+      if (bestT >= 0) {
+        raw.set(pre[bestT].subarray(at0, at1), at0);
+      }
+    }
+  }
+
+  return snapPasses > 0 ? snapRunBoundaries(pre, raw, height, rowSize, lvl, ctxBytes, snapPasses) : raw;
+}
+
 // Per-row brute-force filter selection (crushes high-variation images like greyscale with mixed photo + UI).
 export function filterRowBrute(pre, height, rowSize, lvl = 3, ctxBytes = 16384) {
   const raw = new Uint8Array(height * rowSize);

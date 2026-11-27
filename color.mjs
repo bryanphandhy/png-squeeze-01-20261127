@@ -394,6 +394,18 @@ export function buildCandidateForms(rgba, width, height) {
     ];
     addPerm(freqPerm, 'pal-freq');
 
+    // Pin index 0 = most frequent background color (aligns with 0x00 filter byte) and sort remaining colors by luminance!
+    if (opaqueNodes.length >= 2) {
+      const opByFreq = opaqueNodes.slice().sort((a, b) => colours[b].count - colours[a].count || a - b);
+      const opRestLum = opByFreq.slice(1).sort((a, b) => lum(a) - lum(b) || a - b);
+      const freq0LumaPerm = [
+        ...transNodes.slice().sort((a, b) => colours[a].a - colours[b].a || colours[b].count - colours[a].count || a - b),
+        opByFreq[0],
+        ...opRestLum,
+      ];
+      addPerm(freq0LumaPerm, 'pal-freq0-luma');
+    }
+
     const lumaPerm = [
       ...transNodes.slice().sort((a, b) => colours[a].a - colours[b].a || lum(a) - lum(b) || a - b),
       ...opaqueNodes.slice().sort((a, b) => lum(a) - lum(b) || a - b),

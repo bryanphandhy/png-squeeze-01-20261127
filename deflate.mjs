@@ -49,7 +49,7 @@ export function distSym(d) {
 }
 
 const CL_ORDER = new Uint8Array([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]);
-const SPARSE_BOUNDS = new Uint16Array([18, 26, 34, 50, 66, 98, 130, 194]);
+const LEN_BREAKPOINTS = new Uint16Array([22, 34, 50, 66, 98, 130, 194, 257]);
 
 const FIXED_LL_LENS = new Uint8Array(288);
 for (let i = 0; i <= 143; i++) FIXED_LL_LENS[i] = 8;
@@ -77,12 +77,17 @@ const rleExtBuf = new Uint8Array(320);
 const clFreqBuf = new Int32Array(19);
 const clLensBuf = new Uint8Array(19);
 
-// Reusable LZ77 hash tables (zero per-block allocation!)
+// Reusable Run-Bucket BT3 + fast photo hash-chain tables (zero per-block allocation!)
+const BT_HASH_SIZE = 65536;
+const BT_WIN_MASK = 65535;
+const gBtHead = new Int32Array(BT_HASH_SIZE);
+const gBtSon = new Int32Array((BT_WIN_MASK + 1) * 2);
 const gHead1 = new Int32Array(HASH_SIZE);
 const gPrev1 = new Int32Array(WIN_SIZE);
 const gHead2 = new Int32Array(HASH_SIZE);
 const gPrev2 = new Int32Array(WIN_SIZE);
 const gLastRunPos = new Int32Array(256);
+const gLastPixPos = new Int32Array(4096);
 
 export function computeBitLengths(freqs, n, maxBits, out = new Uint8Array(n)) {
   out.fill(0, 0, n);
@@ -490,11 +495,70 @@ function computeSameFull(data) {
   return same;
 }
 
-// Fast initial lazy/greedy LZ77 parse over full data[] for Dynamic Block Splitting.
-function fastLz77Full(data, same, maxChain) {
+function computeSamePeriodic(data, period) {
   const n = data.length;
-  gHead1.fill(-1);
-  gPrev1.fill(-1);
+  const sp = new Uint16Array(n);
+  if (period !== 3 && period !== 4) return sp;
+  for (let i = n - 1; i >= 0; i--) {
+    if (i + period < n && data[i] === data[i + period]) {
+      const v = sp[i + period] + period;
+      sp[i] = v > 259 ? 259 : v;
+    } else {
+      sp[i] = period;
+    }
+  }
+  return sp;
+}
+
+// Helper: insert position p (with !isRun) into BT3 without emitting matches.
+function bt3InsertOnly(data, p, endLim, maxDepth) {
+  const maxL = endLim - p < 258 ? endLim - p : 258;
+  if (maxL < 3) return;
+  const h = Math.imul((data[p] << 16) | (data[p + 1] << 8) | data[p + 2], 2654435761) >>> 16;
+  let cur = gBtHead[h];
+  gBtHead[h] = p;
+  const winLimit = p > WIN_SIZE ? p - WIN_SIZE : 0;
+  let ptr0 = ((p & BT_WIN_MASK) << 1) + 1;
+  let ptr1 = (p & BT_WIN_MASK) << 1;
+  let len0 = 0;
+  let len1 = 0;
+  for (let depth = 0; depth < maxDepth; depth++) {
+    if (cur < winLimit) {
+      gBtSon[ptr0] = -1;
+      gBtSon[ptr1] = -1;
+      return;
+    }
+    const curSlot = (cur & BT_WIN_MASK) << 1;
+    let l = len0 < len1 ? len0 : len1;
+    while (l < maxL && data[cur + l] === data[p + l]) l++;
+    if (l === maxL) {
+      gBtSon[ptr1] = gBtSon[curSlot];
+      gBtSon[ptr0] = gBtSon[curSlot + 1];
+      return;
+    }
+    if (data[cur + l] < data[p + l]) {
+      gBtSon[ptr1] = cur;
+      ptr1 = curSlot + 1;
+      cur = gBtSon[ptr1];
+      len1 = l;
+    } else {
+      gBtSon[ptr0] = cur;
+      ptr0 = curSlot;
+      cur = gBtSon[ptr0];
+      len0 = l;
+    }
+  }
+  gBtSon[ptr0] = -1;
+  gBtSon[ptr1] = -1;
+}
+
+// Fast initial lazy/greedy LZ77 parse (RB-BT3 for structured images, fast hash-chain for noisy photos maxDepth <= 12).
+function fastLz77Full(data, same, sameP, rowSize, bpp, maxDepth) {
+  const n = data.length;
+  const hasPer = bpp === 3 || bpp === 4;
+  const useHash = maxDepth <= 12;
+  if (useHash) { gHead1.fill(-1); gPrev1.fill(-1); }
+  else gBtHead.fill(-1);
   gHead2.fill(-1);
   gPrev2.fill(-1);
   gLastRunPos.fill(-1);
@@ -518,137 +582,239 @@ function fastLz77Full(data, same, maxChain) {
     count++;
   };
 
-  const insertPos = (p) => {
+  const insertRun = (p) => {
     if (p + 2 >= n) return;
     const b0 = data[p];
     const s = same[p];
-    if (s < 3) {
-      const h = ((b0 << 10) ^ (data[p + 1] << 5) ^ data[p + 2]) & HASH_MASK;
-      gPrev1[p & WIN_MASK] = gHead1[h];
-      gHead1[h] = p;
-    } else {
+    if (s >= 3) {
       const sCap = s > 258 ? 258 : s;
       const nextB = p + sCap < n ? data[p + sCap] : 0;
       const h2 = ((b0 << 10) ^ (sCap << 5) ^ nextB) & HASH_MASK;
       gPrev2[p & WIN_MASK] = gHead2[h2];
       gHead2[h2] = p;
       gLastRunPos[b0] = p;
+    } else if (hasPer) {
+      const sCap = sameP[p] > 258 ? 258 : sameP[p];
+      const nextB = p + sCap < n ? data[p + sCap] : 0;
+      const h2 = (Math.imul((b0 << 16) | (data[p + 1] << 8) | nextB, 2654435761) ^ (sCap * 40503)) & HASH_MASK;
+      gPrev2[p & WIN_MASK] = gHead2[h2];
+      gHead2[h2] = p;
+      const ph = ((b0 << 4) ^ (data[p + 1] << 2) ^ data[p + 2]) & 4095;
+      gLastPixPos[ph] = p;
     }
   };
+  if (hasPer) gLastPixPos.fill(-1);
 
-  const findBest = (p) => {
+  let fbLen = 0;
+  let fbDist = 0;
+
+  const findAndInsert = (p, depthLim) => {
     const maxL = n - p < 258 ? n - p : 258;
-    if (maxL < 3) return 0; // pack len in high bits? Return via outer vars to avoid array alloc!
+    if (maxL < 3) { fbLen = 0; fbDist = 0; return; }
     const b0 = data[p];
     const s = same[p];
+    const sp = hasPer ? sameP[p] : 0;
+    const winLimit = p > WIN_SIZE ? p - WIN_SIZE : 0;
     let bestLen = 2;
     let bestDist = 0;
 
     if (p > 0 && data[p - 1] === b0 && s >= 3) {
       bestLen = s < maxL ? s : maxL;
       bestDist = 1;
-      if (bestLen >= 258) { fbLen = 258; fbDist = 1; return 1; }
-    }
-
-    const limit = p - WIN_SIZE > 0 ? p - WIN_SIZE : 0;
-
-    if (bestLen < maxL && s < 3) {
-      for (let pd = 3; pd <= 4; pd++) {
-        if (p >= pd && p - pd >= limit && data[p - pd] === b0 && data[p - pd + 1] === data[p + 1] && data[p - pd + 2] === data[p + 2]) {
-          let l = 3;
-          while (l < maxL && data[p - pd + l] === data[p + l]) l++;
-          if (l > bestLen) {
-            bestLen = l;
-            bestDist = pd;
-            if (l >= maxL) { fbLen = l; fbDist = pd; return 1; }
-          }
-        }
-      }
+      if (bestLen >= 258) { fbLen = 258; fbDist = 1; return; }
     }
 
     if (s < 3) {
-      const b1 = data[p + 1];
-      const b2 = data[p + 2];
-      const h = ((b0 << 10) ^ (b1 << 5) ^ b2) & HASH_MASK;
-      let cp = gHead1[h];
-      let steps = 0;
-      while (cp >= limit && steps < maxChain) {
-        if (data[cp + bestLen] === data[p + bestLen] && data[cp] === b0 && data[cp + 1] === b1 && data[cp + 2] === b2) {
+      for (let pd = 3; pd <= 4; pd++) {
+        if (p >= pd && p - pd >= winLimit && data[p - pd] === b0 && data[p - pd + 1] === data[p + 1] && data[p - pd + 2] === data[p + 2]) {
           let l = 3;
-          while (l < maxL && data[cp + l] === data[p + l]) l++;
-          if (l > bestLen) {
-            bestLen = l;
-            bestDist = p - cp;
-            if (l >= maxL) break;
+          while (l < maxL && data[p - pd + l] === data[p + l]) l++;
+          if (l > bestLen) { bestLen = l; bestDist = pd; }
+        }
+      }
+    }
+
+    if (s < 3 && (useHash || sp < 12)) {
+      if (useHash) {
+        const b1 = data[p + 1], b2 = data[p + 2];
+        const h = ((b0 << 10) ^ (b1 << 5) ^ b2) & HASH_MASK;
+        let cp = gHead1[h], steps = 0;
+        while (cp >= winLimit && steps < depthLim) {
+          if (data[cp + bestLen] === data[p + bestLen] && data[cp] === b0 && data[cp + 1] === b1 && data[cp + 2] === b2) {
+            let l = 3;
+            while (l < maxL && data[cp + l] === data[p + l]) l++;
+            if (l > bestLen) { bestLen = l; bestDist = p - cp; if (l >= maxL) break; }
+          }
+          const nxt = gPrev1[cp & WIN_MASK];
+          if (nxt >= cp) break;
+          cp = nxt;
+          steps++;
+        }
+        gPrev1[p & WIN_MASK] = gHead1[h];
+        gHead1[h] = p;
+      } else {
+        const h = Math.imul((b0 << 16) | (data[p + 1] << 8) | data[p + 2], 2654435761) >>> 16;
+        let cur = gBtHead[h];
+        gBtHead[h] = p;
+        let ptr0 = ((p & BT_WIN_MASK) << 1) + 1;
+        let ptr1 = (p & BT_WIN_MASK) << 1;
+        let len0 = 0, len1 = 0;
+        let closed = false;
+        for (let depth = 0; depth < depthLim; depth++) {
+          if (cur < winLimit) break;
+          const curSlot = (cur & BT_WIN_MASK) << 1;
+          let l = len0 < len1 ? len0 : len1;
+          while (l < maxL && data[cur + l] === data[p + l]) l++;
+          if (l > bestLen) { bestLen = l; bestDist = p - cur; }
+          if (l === maxL) {
+            gBtSon[ptr1] = gBtSon[curSlot];
+            gBtSon[ptr0] = gBtSon[curSlot + 1];
+            closed = true;
+            break;
+          }
+          if (data[cur + l] < data[p + l]) {
+            gBtSon[ptr1] = cur;
+            ptr1 = curSlot + 1;
+            cur = gBtSon[ptr1];
+            len1 = l;
+          } else {
+            gBtSon[ptr0] = cur;
+            ptr0 = curSlot;
+            cur = gBtSon[ptr0];
+            len0 = l;
           }
         }
-        const nxt = gPrev1[cp & WIN_MASK];
-        if (nxt >= cp) break;
-        cp = nxt;
-        steps++;
+        if (!closed) { gBtSon[ptr0] = -1; gBtSon[ptr1] = -1; }
       }
-    } else {
+    } else if (s >= 3) {
       if (bestDist === 0) {
         const lr = gLastRunPos[b0];
-        if (lr >= limit) {
+        if (lr >= winLimit) {
           let l = s < maxL ? s : maxL;
           const sr = same[lr];
           if (sr < l) l = sr;
           if (l > bestLen) { bestLen = l; bestDist = p - lr; }
         }
       }
-      const sCap = s > 258 ? 258 : s;
-      const nextB = p + sCap < n ? data[p + sCap] : 0;
-      const h2 = ((b0 << 10) ^ (sCap << 5) ^ nextB) & HASH_MASK;
-      let cp = gHead2[h2];
-      let steps = 0;
-      while (cp >= limit && steps < maxChain) {
-        if (data[cp + bestLen] === data[p + bestLen] && same[cp] >= sCap && data[cp] === b0) {
-          let l = sCap;
-          while (l < maxL && data[cp + l] === data[p + l]) l++;
-          if (l > bestLen) {
-            bestLen = l;
-            bestDist = p - cp;
-            if (l >= maxL) break;
+      if (bestLen < maxL) {
+        const sCap = s > 258 ? 258 : s;
+        const nextB = p + sCap < n ? data[p + sCap] : 0;
+        const h2 = ((b0 << 10) ^ (sCap << 5) ^ nextB) & HASH_MASK;
+        let cp = gHead2[h2], steps = 0;
+        while (cp >= winLimit && steps < depthLim) {
+          if (data[cp + bestLen] === data[p + bestLen] && same[cp] >= sCap && data[cp] === b0) {
+            let l = sCap;
+            while (l < maxL && data[cp + l] === data[p + l]) l++;
+            if (l > bestLen) { bestLen = l; bestDist = p - cp; if (l >= maxL) break; }
           }
+          const nxt = gPrev2[cp & WIN_MASK];
+          if (nxt >= cp) break;
+          cp = nxt;
+          steps++;
         }
-        const nxt = gPrev2[cp & WIN_MASK];
-        if (nxt >= cp) break;
-        cp = nxt;
-        steps++;
+      }
+      insertRun(p);
+    } else {
+      const b1 = data[p + 1], b2 = data[p + 2];
+      if (bestLen < maxL) {
+        const ph = ((b0 << 4) ^ (b1 << 2) ^ b2) & 4095;
+        const lp = gLastPixPos[ph];
+        if (lp >= winLimit && data[lp] === b0 && data[lp + 1] === b1 && data[lp + 2] === b2) {
+          let l = 3;
+          while (l < maxL && data[lp + l] === data[p + l]) l++;
+          if (l > bestLen) { bestLen = l; bestDist = p - lp; }
+        }
+      }
+      if (bestLen < maxL) {
+        const sCap = sp > 258 ? 258 : sp;
+        const nextB = p + sCap < n ? data[p + sCap] : 0;
+        const h2 = (Math.imul((b0 << 16) | (b1 << 8) | nextB, 2654435761) ^ (sCap * 40503)) & HASH_MASK;
+        let cp = gHead2[h2], steps = 0;
+        while (cp >= winLimit && steps < depthLim) {
+          if (data[cp + bestLen] === data[p + bestLen] && data[cp] === b0 && data[cp + 1] === b1 && data[cp + 2] === b2) {
+            let l = 3;
+            while (l < maxL && data[cp + l] === data[p + l]) l++;
+            if (l > bestLen) { bestLen = l; bestDist = p - cp; if (l >= maxL) break; }
+          }
+          const nxt = gPrev2[cp & WIN_MASK];
+          if (nxt >= cp) break;
+          cp = nxt;
+          steps++;
+        }
+      }
+      insertRun(p);
+    }
+
+    if (rowSize > 4 && bestLen < maxL) {
+      const b1 = data[p + 1], b2 = data[p + 2];
+      const maxK = rowSize < 2500 ? 4 : 6;
+      for (let k = 1, rd = rowSize; k <= maxK && rd <= WIN_SIZE && rd <= p; k++, rd += rowSize) {
+        const cp = p - rd;
+        if (data[cp + bestLen] === data[p + bestLen] && data[cp] === b0 && data[cp + 1] === b1 && data[cp + 2] === b2) {
+          let l = 3;
+          while (l < maxL && data[cp + l] === data[p + l]) l++;
+          if (l > bestLen) { bestLen = l; bestDist = rd; if (l >= maxL) break; }
+        }
       }
     }
+
     fbLen = bestDist > 0 ? bestLen : 0;
     fbDist = bestDist;
-    return bestDist > 0 ? 1 : 0;
   };
 
-  let fbLen = 0;
-  let fbDist = 0;
   let p = 0;
+  let haveNext = false;
+  let nextLen = 0, nextDist = 0;
+
   while (p < n) {
-    findBest(p);
-    const len1 = fbLen;
-    const dist1 = fbDist;
-    insertPos(p);
+    let len1, dist1;
+    if (haveNext) {
+      len1 = nextLen; dist1 = nextDist; haveNext = false;
+    } else {
+      findAndInsert(p, maxDepth);
+      len1 = fbLen; dist1 = fbDist;
+    }
+
     if (len1 >= 3 && (len1 > 3 || dist1 <= 4096)) {
       if (len1 < 32 && p + 1 < n) {
-        findBest(p + 1);
+        findAndInsert(p + 1, maxDepth);
         if (fbLen > len1 + 1 || (fbLen === len1 + 1 && fbDist < dist1)) {
           pushSym(data[p], 0, p);
+          haveNext = true;
+          nextLen = fbLen;
+          nextDist = fbDist;
           p++;
           continue;
         }
+        pushSym(256 + len1, dist1, p);
+        const endP = p + len1;
+        const insSkip = (q) => {
+          if (q + 2 >= n) return;
+          if (same[q] < 3 && (useHash || !hasPer || sameP[q] < 12)) {
+            if (useHash) {
+              const h = ((data[q] << 10) ^ (data[q + 1] << 5) ^ data[q + 2]) & HASH_MASK;
+              gPrev1[q & WIN_MASK] = gHead1[h]; gHead1[h] = q;
+            } else bt3InsertOnly(data, q, n, 8);
+          } else if (same[q] < 258 || q === endP - 1) insertRun(q);
+        };
+        if (len1 < 48) { for (let q = p + 2; q < endP; q++) insSkip(q); }
+        else insSkip(endP - 1);
+        p = endP;
+        continue;
       }
       pushSym(256 + len1, dist1, p);
       const endP = p + len1;
-      if (len1 < 128) {
-        for (let q = p + 1; q < endP; q++) {
-          if (same[q] < 258 || q === endP - 1) insertPos(q);
-        }
-      } else {
-        insertPos(endP - 1);
-      }
+      const insSkip = (q) => {
+        if (q + 2 >= n) return;
+        if (same[q] < 3 && (useHash || !hasPer || sameP[q] < 12)) {
+          if (useHash) {
+            const h = ((data[q] << 10) ^ (data[q + 1] << 5) ^ data[q + 2]) & HASH_MASK;
+            gPrev1[q & WIN_MASK] = gHead1[h]; gHead1[h] = q;
+          } else bt3InsertOnly(data, q, n, 8);
+        } else if (same[q] < 258 || q === endP - 1) insertRun(q);
+      };
+      if (len1 < 48) { for (let q = p + 1; q < endP; q++) insSkip(q); }
+      else insSkip(endP - 1);
       p = endP;
     } else {
       pushSym(data[p], 0, p);
@@ -664,7 +830,8 @@ function fastLz77Full(data, same, maxChain) {
   };
 }
 
-// Shared checkpointed recursive 9-point dynamic block splitter over an LZ77 symbol stream.
+// Checkpointed Dynamic Block Splitter with Global 1D DP over micro-atoms (solves A-B-A regime sandwiches!)
+// plus exact 9-point local boundary snapping and recursive sub-splitting.
 function splitSymbolStream(syms, dists, M, maxBlocks, minSegLen, maxCp, fineScan) {
   const symCode = new Uint16Array(M);
   const distCode = new Uint8Array(M);
@@ -731,7 +898,7 @@ function splitSymbolStream(syms, dists, M, maxBlocks, minSegLen, maxCp, fineScan
     const NUM = 9;
     let lo = l + 1;
     let hi = r - 1;
-    if (hi - lo < 256) return { pos: -1, cost: Infinity };
+    if (hi - lo < 128) return { pos: -1, cost: Infinity };
     let bestPos = -1;
     let bestCost = Infinity;
     const pts = new Int32Array(NUM);
@@ -759,7 +926,83 @@ function splitSymbolStream(syms, dists, M, maxBlocks, minSegLen, maxCp, fineScan
     return { pos: bestPos, cost: bestCost };
   };
 
-  const segs = [{ l: 0, r: M, cost: rangeCost(0, M), done: false }];
+  // Phase 1: Global 1D DP over K <= 28 exact-aligned micro-atoms (catches A-B-A regime sandwiches!).
+  let segs = null;
+  const K = Math.min(28, Math.floor(M / Math.max(256, minSegLen >>> 1)));
+  if (fineScan && K >= 3 && maxBlocks >= 4) {
+    const atomPos = new Int32Array(K + 1);
+    for (let k = 0; k <= K; k++) atomPos[k] = Math.floor((k * M) / K);
+    const atomCp = new Int32Array((K + 1) * STRIDE);
+    for (let k = 1; k <= K; k++) {
+      fillFreq(0, atomPos[k], tmpLL, tmpD);
+      const off = k * STRIDE;
+      for (let s = 0; s < 286; s++) atomCp[off + s] = tmpLL[s];
+      atomCp[off + 256] = 0;
+      for (let s = 0; s < 30; s++) atomCp[off + 286 + s] = tmpD[s];
+    }
+    const atomRangeCost = (a, b) => {
+      const oL = a * STRIDE, oR = b * STRIDE;
+      for (let s = 0; s < 286; s++) tmpLL[s] = atomCp[oR + s] - atomCp[oL + s];
+      for (let s = 0; s < 30; s++) tmpD[s] = atomCp[oR + 286 + s] - atomCp[oL + 286 + s];
+      tmpLL[256] = 1;
+      const extra = extraPrefix[atomPos[b]] - extraPrefix[atomPos[a]];
+      const dyn = evalDynamicBlockFast(tmpLL, tmpD) + extra;
+      const fix = evalFixedBlockDataBits(tmpLL, tmpD) + extra;
+      return dyn < fix ? dyn : fix;
+    };
+
+    const dp = new Float64Array(K + 1).fill(1e30);
+    const prevAtom = new Int32Array(K + 1).fill(-1);
+    dp[0] = 0;
+    for (let j = 1; j <= K; j++) {
+      for (let i = 0; i < j; i++) {
+        const c = dp[i] + atomRangeCost(i, j) + (i > 0 ? 16 : 0);
+        if (c < dp[j]) { dp[j] = c; prevAtom[j] = i; }
+      }
+    }
+
+    const cuts = [];
+    for (let cur = K; cur > 0; cur = prevAtom[cur]) cuts.push(atomPos[cur]);
+    cuts.push(0);
+    cuts.reverse();
+
+    // Locally snap each DP boundary to exact symbol precision inside [cuts[t-1], cuts[t+1]].
+    for (let pass = 0; pass < 2 && cuts.length > 2; pass++) {
+      for (let t = 1; t < cuts.length - 1; t++) {
+        const left = cuts[t - 1], right = cuts[t + 1];
+        const atomW = Math.max(256, Math.ceil(M / K));
+        const lo = Math.max(left + 128, cuts[t] - atomW);
+        const hi = Math.min(right - 128, cuts[t] + atomW);
+        if (hi <= lo) continue;
+        let bestP = cuts[t], bestV = rangeCost(left, bestP) + rangeCost(bestP, right);
+        const NUM = 9;
+        let sLo = lo, sHi = hi;
+        const pts = new Int32Array(NUM);
+        for (let iter = 0; iter < 5 && sHi - sLo >= NUM; iter++) {
+          const span = sHi - sLo;
+          for (let k = 0; k < NUM; k++) pts[k] = sLo + Math.floor(((k + 1) * span) / (NUM + 1));
+          let bestK = 0, minV = Infinity;
+          for (let k = 0; k < NUM; k++) {
+            const v = rangeCost(left, pts[k]) + rangeCost(pts[k], right);
+            if (v < minV) { minV = v; bestK = k; }
+          }
+          if (minV < bestV) { bestV = minV; bestP = pts[bestK]; }
+          sLo = bestK === 0 ? sLo : pts[bestK - 1];
+          sHi = bestK === NUM - 1 ? sHi : pts[bestK + 1];
+        }
+        cuts[t] = bestP;
+      }
+    }
+
+    segs = [];
+    for (let t = 0; t + 1 < cuts.length; t++) {
+      segs.push({ l: cuts[t], r: cuts[t + 1], cost: rangeCost(cuts[t], cuts[t + 1]), done: false });
+    }
+  } else {
+    segs = [{ l: 0, r: M, cost: rangeCost(0, M), done: false }];
+  }
+
+  // Phase 2: Recursive greedy refinement on any remaining large segment up to maxBlocks.
   while (segs.length < maxBlocks) {
     let pick = -1, maxLen = 0;
     for (let i = 0; i < segs.length; i++) {
@@ -785,13 +1028,13 @@ function splitSymbolStream(syms, dists, M, maxBlocks, minSegLen, maxCp, fineScan
   return { segs, fillFreq, extraPrefix };
 }
 
-function splitBlocks(data, same, maxBlocks, fastChain) {
+function splitBlocks(data, same, sameP, rowSize, bpp, maxBlocks, fastChain) {
   const n = data.length;
   if (maxBlocks <= 1 || n < 8192) return { boundaries: [0, n], initFreqs: [null] };
-  const lz = fastLz77Full(data, same, fastChain);
-  if (lz.count < 2048) return { boundaries: [0, n], initFreqs: [null] };
+  const lz = fastLz77Full(data, same, sameP, rowSize, bpp, Math.min(20, Math.max(12, fastChain)));
+  if (lz.count < 1024) return { boundaries: [0, n], initFreqs: [null] };
 
-  const { segs, fillFreq, extraPrefix } = splitSymbolStream(lz.syms, lz.dists, lz.count, maxBlocks, 768, 1500, true);
+  const { segs, fillFreq, extraPrefix } = splitSymbolStream(lz.syms, lz.dists, lz.count, maxBlocks, 384, 2000, true);
   const boundaries = [0];
   const initFreqs = [];
   for (let i = 0; i < segs.length; i++) {
@@ -812,8 +1055,8 @@ function splitBlocks(data, same, maxBlocks, fastChain) {
 
 function refineSplitOptimizedBlock(block, maxSubBlocks) {
   const M = block.count;
-  if (maxSubBlocks <= 1 || M < 1536) return [block];
-  const { segs, fillFreq, extraPrefix } = splitSymbolStream(block.syms, block.dists, M, maxSubBlocks, 1024, 512, false);
+  if (maxSubBlocks <= 1 || M < 768) return [block];
+  const { segs, fillFreq, extraPrefix } = splitSymbolStream(block.syms, block.dists, M, maxSubBlocks, 384, 768, false);
   if (segs.length === 1) return [block];
 
   const byteOff = new Int32Array(M + 1);
@@ -840,39 +1083,70 @@ function refineSplitOptimizedBlock(block, maxSubBlocks) {
   });
 }
 
-// Compute compact Pareto-optimal match list for every position in block [blockStart, blockEnd)
-// using full 32KB lookbehind window, O(1) sustained-258 extension, and zero per-block hash table alloc.
-function computeBlockMatches(data, same, blockStart, blockEnd, maxChain) {
+// Compute exact Pareto-optimal match list for every position in block [blockStart, blockEnd)
+// using Period-aware Run-Bucket BT3 (carries tree state continuously across sequential blocks!).
+function computeBlockMatches(data, same, sameP, rowSize, bpp, blockStart, blockEnd, maxDepth, resetState = true) {
   const B = blockEnd - blockStart;
   const winStart = blockStart > WIN_SIZE ? blockStart - WIN_SIZE : 0;
+  const hasPer = bpp === 3 || bpp === 4;
+  const useHash = maxDepth <= 28;
 
-  gHead1.fill(-1);
-  gPrev1.fill(-1);
-  gHead2.fill(-1);
-  gPrev2.fill(-1);
-  gLastRunPos.fill(-1);
-
-  const insertWin = (p) => {
-    if (p + 2 >= blockEnd) return;
+  const insertRun = (p) => {
+    if (p + 2 >= data.length) return;
     const b0 = data[p];
     const s = same[p];
-    if (s < 3) {
-      const h = ((b0 << 10) ^ (data[p + 1] << 5) ^ data[p + 2]) & HASH_MASK;
-      gPrev1[p & WIN_MASK] = gHead1[h];
-      gHead1[h] = p;
-    } else {
+    if (s >= 3) {
       const sCap = s > 258 ? 258 : s;
-      const nextB = p + sCap < blockEnd ? data[p + sCap] : 0;
+      const nextB = p + sCap < data.length ? data[p + sCap] : 0;
       const h2 = ((b0 << 10) ^ (sCap << 5) ^ nextB) & HASH_MASK;
       gPrev2[p & WIN_MASK] = gHead2[h2];
       gHead2[h2] = p;
       gLastRunPos[b0] = p;
+    } else if (hasPer && !useHash) {
+      const sp = sameP[p];
+      const sCap = sp > 258 ? 258 : sp;
+      const nextB = p + sCap < data.length ? data[p + sCap] : 0;
+      const h2 = (Math.imul((b0 << 16) | (data[p + 1] << 8) | nextB, 2654435761) ^ (sCap * 40503)) & HASH_MASK;
+      gPrev2[p & WIN_MASK] = gHead2[h2];
+      gHead2[h2] = p;
+      const ph = ((b0 << 4) ^ (data[p + 1] << 2) ^ data[p + 2]) & 4095;
+      gLastPixPos[ph] = p;
     }
   };
 
-  for (let p = winStart; p < blockStart; p++) {
-    if (same[p] < 258 || p === blockStart - 1 || data[p] !== data[p + 1]) {
-      insertWin(p);
+  if (resetState) {
+    if (useHash) { gHead1.fill(-1); gPrev1.fill(-1); }
+    else gBtHead.fill(-1);
+    gHead2.fill(-1);
+    gPrev2.fill(-1);
+    gLastRunPos.fill(-1);
+    if (hasPer && !useHash) gLastPixPos.fill(-1);
+    for (let p = winStart; p < blockStart; p++) {
+      const s = same[p];
+      const sp = hasPer ? sameP[p] : 0;
+      if (s < 3 && (useHash || sp < 12)) {
+        if (useHash) {
+          if (p + 2 < data.length) {
+            const h = ((data[p] << 10) ^ (data[p + 1] << 5) ^ data[p + 2]) & HASH_MASK;
+            gPrev1[p & WIN_MASK] = gHead1[h]; gHead1[h] = p;
+          }
+        } else bt3InsertOnly(data, p, data.length, 16);
+      } else if (s < 258 || p === blockStart - 1 || data[p] !== data[p + 1]) {
+        insertRun(p);
+      }
+    }
+  } else if (blockStart >= 2) {
+    for (let p = blockStart - 2; p < blockStart; p++) {
+      const s = same[p];
+      const sp = hasPer ? sameP[p] : 0;
+      if (s < 3 && (useHash || sp < 12)) {
+        if (useHash) {
+          if (p + 2 < data.length) {
+            const h = ((data[p] << 10) ^ (data[p + 1] << 5) ^ data[p + 2]) & HASH_MASK;
+            gPrev1[p & WIN_MASK] = gHead1[h]; gHead1[h] = p;
+          }
+        } else bt3InsertOnly(data, p, data.length, 16);
+      } else insertRun(p);
     }
   }
 
@@ -890,17 +1164,18 @@ function computeBlockMatches(data, same, blockStart, blockEnd, maxChain) {
     }
   };
 
-  // Track sustained 258-byte matches across consecutive bytes for O(1) cross-row matching!
   let prev258Dist = 0;
 
   for (let i = 0; i < B; i++) {
-    mOff[i] = poolSize;
+    const startP = poolSize;
+    mOff[i] = startP;
     const p = blockStart + i;
     const maxL = blockEnd - p < 258 ? blockEnd - p : 258;
     if (maxL < 3) { prev258Dist = 0; continue; }
 
     const b0 = data[p];
     const s = same[p];
+    const sp = hasPer ? sameP[p] : 0;
 
     // Fast path 1: interior of a >=258 uniform run -> (258, 1) strictly dominates everything.
     if (s >= 258 && p > 0 && data[p - 1] === b0) {
@@ -913,7 +1188,6 @@ function computeBlockMatches(data, same, blockStart, blockEnd, maxChain) {
     }
 
     // Fast path 2: O(1) extension of previous position's 258-byte match!
-    // Bypass hash chain if prev258Dist <= 4 (0 extra bits, unbeatable distance class!).
     let known258Dist = 0;
     if (prev258Dist > 1 && maxL === 258 && p >= prev258Dist && data[p + 257] === data[p - prev258Dist + 257]) {
       if (prev258Dist <= 4) {
@@ -921,6 +1195,7 @@ function computeBlockMatches(data, same, blockStart, blockEnd, maxChain) {
         mLen[poolSize] = 258;
         mDist[poolSize] = prev258Dist;
         poolSize++;
+        if (s < 3 && sp < 12 && (i & 7) === 0) bt3InsertOnly(data, p, blockEnd, 8);
         continue;
       }
       known258Dist = prev258Dist;
@@ -929,10 +1204,7 @@ function computeBlockMatches(data, same, blockStart, blockEnd, maxChain) {
     prev258Dist = 0;
     let bestLen = 2;
     let bestDist = 0;
-    const limit = known258Dist > 0
-      ? (p - known258Dist + 1 > 0 ? p - known258Dist + 1 : 0)
-      : (p - WIN_SIZE > 0 ? p - WIN_SIZE : 0);
-    let chainLim = known258Dist > 0 ? (maxChain > 8 ? 8 : maxChain) : maxChain;
+    const winLimit = p > WIN_SIZE ? p - WIN_SIZE : 0;
 
     if (p > 0 && data[p - 1] === b0 && s >= 3) {
       const rl = s < maxL ? s : maxL;
@@ -944,10 +1216,10 @@ function computeBlockMatches(data, same, blockStart, blockEnd, maxChain) {
       bestDist = 1;
     }
 
-    // Fast O(1) check for period-3 and period-4 solid pixel runs (RGB/RGBA filter 0)!
+    // Fast O(1) check for period-3 and period-4 solid pixel runs (RGB/RGBA filter 0).
     if (bestLen < maxL && s < 3) {
       for (let pd = 3; pd <= 4; pd++) {
-        if (p >= pd && p - pd >= limit && data[p - pd] === b0 && data[p - pd + 1] === data[p + 1] && data[p - pd + 2] === data[p + 2]) {
+        if (p >= pd && p - pd >= winLimit && data[p - pd] === b0 && data[p - pd + 1] === data[p + 1] && data[p - pd + 2] === data[p + 2]) {
           let l = 3;
           while (l < maxL && data[p - pd + l] === data[p + l]) l++;
           if (l > bestLen) {
@@ -963,20 +1235,118 @@ function computeBlockMatches(data, same, blockStart, blockEnd, maxChain) {
       }
     }
 
-    // Gentle nice-match tapering: only taper once we already have a very long (>= 128) match!
-    if (bestLen >= 192 && chainLim > 12) chainLim = 12;
-    else if (bestLen >= 128 && chainLim > 24) chainLim = 24;
-
-    if (bestLen < maxL) {
-      if (s < 3) {
-        const b1 = data[p + 1];
-        const b2 = data[p + 2];
+    const isPerRun = !useHash && s < 3 && sp >= 12;
+    if (s < 3 && !isPerRun) {
+      if (useHash) {
+        // Ultra-fast hash-chain with 1-byte bestLen quick-reject for noisy full-screen photo images!
+        const b1 = data[p + 1], b2 = data[p + 2];
         const h = ((b0 << 10) ^ (b1 << 5) ^ b2) & HASH_MASK;
-        let cp = gHead1[h];
-        let steps = 0;
-        while (cp >= limit && steps < chainLim) {
+        const hLim = known258Dist > 0 ? Math.max(winLimit, p - known258Dist + 1) : winLimit;
+        let cp = gHead1[h], steps = 0;
+        const cLim = known258Dist > 0 ? 8 : maxDepth;
+        while (cp >= hLim && steps < cLim) {
           if (data[cp + bestLen] === data[p + bestLen] && data[cp] === b0 && data[cp + 1] === b1 && data[cp + 2] === b2) {
             let l = 3;
+            while (l < maxL && data[cp + l] === data[p + l]) l++;
+            if (l > bestLen) {
+              ensurePool(1);
+              mLen[poolSize] = l;
+              mDist[poolSize] = p - cp;
+              poolSize++;
+              bestLen = l;
+              bestDist = p - cp;
+              if (l >= maxL) break;
+            }
+          }
+          const nxt = gPrev1[cp & WIN_MASK];
+          if (nxt >= cp) break;
+          cp = nxt;
+          steps++;
+        }
+        gPrev1[p & WIN_MASK] = gHead1[h];
+        gHead1[h] = p;
+      } else {
+        // Pure non-run positions go into BT3 -> compare up to treeMaxL (data.length) to keep BST exact across blocks!
+        const treeMaxL = data.length - p < 258 ? data.length - p : 258;
+        const depthLim = bestLen >= 258
+          ? 4
+          : known258Dist > 0
+            ? (maxDepth > 8 ? 8 : maxDepth)
+            : (bestLen >= 192 ? 12 : bestLen >= 128 ? 24 : maxDepth);
+        const h = Math.imul((b0 << 16) | (data[p + 1] << 8) | data[p + 2], 2654435761) >>> 16;
+        let cur = gBtHead[h];
+        gBtHead[h] = p;
+        let ptr0 = ((p & BT_WIN_MASK) << 1) + 1;
+        let ptr1 = (p & BT_WIN_MASK) << 1;
+        let len0 = 0;
+        let len1 = 0;
+        let closed = false;
+        for (let depth = 0; depth < depthLim; depth++) {
+          if (cur < winLimit) break;
+          const curSlot = (cur & BT_WIN_MASK) << 1;
+          let l = len0 < len1 ? len0 : len1;
+          while (l < treeMaxL && data[cur + l] === data[p + l]) l++;
+          const emitL = l < maxL ? l : maxL;
+          if (emitL > bestLen && (known258Dist === 0 || (p - cur) < known258Dist)) {
+            ensurePool(1);
+            mLen[poolSize] = emitL;
+            mDist[poolSize] = p - cur;
+            poolSize++;
+            bestLen = emitL;
+            bestDist = p - cur;
+          }
+          if (l === treeMaxL) {
+            gBtSon[ptr1] = gBtSon[curSlot];
+            gBtSon[ptr0] = gBtSon[curSlot + 1];
+            closed = true;
+            break;
+          }
+          if (data[cur + l] < data[p + l]) {
+            gBtSon[ptr1] = cur;
+            ptr1 = curSlot + 1;
+            cur = gBtSon[ptr1];
+            len1 = l;
+          } else {
+            gBtSon[ptr0] = cur;
+            ptr0 = curSlot;
+            cur = gBtSon[ptr0];
+            len0 = l;
+          }
+        }
+        if (!closed) { gBtSon[ptr0] = -1; gBtSon[ptr1] = -1; }
+      }
+    } else if (s >= 3) {
+      // Period-1 Run-Bucket search
+      const runLimit = known258Dist > 0 ? Math.max(winLimit, p - known258Dist + 1) : winLimit;
+      let chainLim = known258Dist > 0 ? (maxDepth > 8 ? 8 : maxDepth) : maxDepth;
+      if (bestLen >= 192 && chainLim > 12) chainLim = 12;
+      else if (bestLen >= 128 && chainLim > 24) chainLim = 24;
+
+      if (bestLen === 2) {
+        const lr = gLastRunPos[b0];
+        if (lr >= runLimit) {
+          let l = s < maxL ? s : maxL;
+          const sr = same[lr];
+          if (sr < l) l = sr;
+          if (l > bestLen) {
+            ensurePool(1);
+            mLen[poolSize] = l;
+            mDist[poolSize] = p - lr;
+            poolSize++;
+            bestLen = l;
+            bestDist = p - lr;
+          }
+        }
+      }
+      if (bestLen < maxL) {
+        const sCap = s > 258 ? 258 : s;
+        const nextB = p + sCap < blockEnd ? data[p + sCap] : 0;
+        const h2 = ((b0 << 10) ^ (sCap << 5) ^ nextB) & HASH_MASK;
+        let cp = gHead2[h2];
+        let steps = 0;
+        while (cp >= runLimit && steps < chainLim) {
+          if (data[cp + bestLen] === data[p + bestLen] && same[cp] >= sCap && data[cp] === b0) {
+            let l = sCap;
             while (l < maxL && data[cp + l] === data[p + l]) l++;
             if (l > bestLen) {
               ensurePool(1);
@@ -990,54 +1360,82 @@ function computeBlockMatches(data, same, blockStart, blockEnd, maxChain) {
               else if (l >= 128 && chainLim > 24) chainLim = 24;
             }
           }
-          const nxt = gPrev1[cp & WIN_MASK];
+          const nxt = gPrev2[cp & WIN_MASK];
           if (nxt >= cp) break;
           cp = nxt;
           steps++;
         }
-      } else {
-        if (bestLen === 2) {
-          const lr = gLastRunPos[b0];
-          if (lr >= limit) {
-            let l = s < maxL ? s : maxL;
-            const sr = same[lr];
-            if (sr < l) l = sr;
+      }
+      insertRun(p);
+    } else {
+      // Period-bpp Run-Bucket search (prevents solid RGB/RGBA spans from creating degenerate BT3 spines!)
+      const runLimit = known258Dist > 0 ? Math.max(winLimit, p - known258Dist + 1) : winLimit;
+      const b1 = data[p + 1], b2 = data[p + 2];
+      if (bestLen < maxL) {
+        const ph = ((b0 << 4) ^ (b1 << 2) ^ b2) & 4095;
+        const lp = gLastPixPos[ph];
+        if (lp >= runLimit && data[lp] === b0 && data[lp + 1] === b1 && data[lp + 2] === b2) {
+          let l = 3;
+          while (l < maxL && data[lp + l] === data[p + l]) l++;
+          if (l > bestLen) {
+            ensurePool(1);
+            mLen[poolSize] = l;
+            mDist[poolSize] = p - lp;
+            poolSize++;
+            bestLen = l;
+            bestDist = p - lp;
+          }
+        }
+      }
+      if (bestLen < maxL) {
+        const sCap = sp > 258 ? 258 : sp;
+        const nextB = p + sCap < blockEnd ? data[p + sCap] : 0;
+        const h2 = (Math.imul((b0 << 16) | (b1 << 8) | nextB, 2654435761) ^ (sCap * 40503)) & HASH_MASK;
+        let cp = gHead2[h2];
+        let steps = 0;
+        const chainLim = known258Dist > 0 ? 8 : Math.min(maxDepth, 48);
+        while (cp >= runLimit && steps < chainLim) {
+          if (data[cp + bestLen] === data[p + bestLen] && data[cp] === b0 && data[cp + 1] === b1 && data[cp + 2] === b2) {
+            let l = 3;
+            while (l < maxL && data[cp + l] === data[p + l]) l++;
             if (l > bestLen) {
               ensurePool(1);
               mLen[poolSize] = l;
-              mDist[poolSize] = p - lr;
+              mDist[poolSize] = p - cp;
               poolSize++;
               bestLen = l;
-              bestDist = p - lr;
+              bestDist = p - cp;
+              if (l >= maxL) break;
             }
           }
+          const nxt = gPrev2[cp & WIN_MASK];
+          if (nxt >= cp) break;
+          cp = nxt;
+          steps++;
         }
-        if (bestLen < maxL) {
-          const sCap = s > 258 ? 258 : s;
-          const nextB = p + sCap < blockEnd ? data[p + sCap] : 0;
-          const h2 = ((b0 << 10) ^ (sCap << 5) ^ nextB) & HASH_MASK;
-          let cp = gHead2[h2];
-          let steps = 0;
-          while (cp >= limit && steps < chainLim) {
-            if (data[cp + bestLen] === data[p + bestLen] && same[cp] >= sCap && data[cp] === b0) {
-              let l = sCap;
-              while (l < maxL && data[cp + l] === data[p + l]) l++;
-              if (l > bestLen) {
-                ensurePool(1);
-                mLen[poolSize] = l;
-                mDist[poolSize] = p - cp;
-                poolSize++;
-                bestLen = l;
-                bestDist = p - cp;
-                if (l >= maxL) break;
-                if (l >= 192 && chainLim > 12) chainLim = 12;
-                else if (l >= 128 && chainLim > 24) chainLim = 24;
-              }
-            }
-            const nxt = gPrev2[cp & WIN_MASK];
-            if (nxt >= cp) break;
-            cp = nxt;
-            steps++;
+      }
+      insertRun(p);
+    }
+
+    // Explicit Pareto-exact vertical cross-row check (skip on shallow noisy-photo mode maxDepth <= 28)
+    if (rowSize > 4 && maxDepth > 28 && bestLen < maxL) {
+      const b1 = data[p + 1], b2 = data[p + 2];
+      const maxK = rowSize < 2500 ? 4 : 6;
+      for (let k = 1, rd = rowSize; k <= maxK && rd <= WIN_SIZE && rd <= p; k++, rd += rowSize) {
+        if (known258Dist > 0 && rd >= known258Dist) break;
+        const cp = p - rd;
+        if (data[cp + bestLen] === data[p + bestLen] && data[cp] === b0 && data[cp + 1] === b1 && data[cp + 2] === b2) {
+          let l = 3;
+          while (l < maxL && data[cp + l] === data[p + l]) l++;
+          if (l > bestLen) {
+            while (poolSize > startP && mDist[poolSize - 1] >= rd && mLen[poolSize - 1] <= l) poolSize--;
+            ensurePool(1);
+            mLen[poolSize] = l;
+            mDist[poolSize] = rd;
+            poolSize++;
+            bestLen = l;
+            bestDist = rd;
+            if (l >= maxL) break;
           }
         }
       }
@@ -1053,7 +1451,6 @@ function computeBlockMatches(data, same, blockStart, blockEnd, maxChain) {
     }
 
     if (bestLen === 258) prev258Dist = bestDist;
-    insertWin(p);
   }
   mOff[B] = poolSize;
 
@@ -1068,11 +1465,11 @@ function computeBlockMatches(data, same, blockStart, blockEnd, maxChain) {
   };
 }
 
-// Iterative Viterbi Optimal Parsing on a single block [blockStart, blockEnd).
-// Can reuse precomputed parent match pool (preMatches, preBase) for fast zero-match-cost sub-block re-optimization!
-function optimizeBlock(data, same, blockStart, blockEnd, maxChain, numIters, initFreq, preMatches = null, preBase = 0) {
+// Dual-Basin Iterative Viterbi Optimal Parsing on a single block [blockStart, blockEnd)
+// with Exact-258 polish iteration and zero extra match-finding cost!
+function optimizeBlock(data, same, sameP, rowSize, bpp, blockStart, blockEnd, maxDepth, numIters, initFreq, preMatches = null, preBase = 0, allowExact258 = true, resetState = true) {
   const B = blockEnd - blockStart;
-  const matches = preMatches ?? computeBlockMatches(data, same, blockStart, blockEnd, maxChain);
+  const matches = preMatches ?? computeBlockMatches(data, same, sameP, rowSize, bpp, blockStart, blockEnd, maxDepth, resetState);
   const { mOff, mLen, mDist, mDistSym } = matches;
   const baseShift = preMatches ? (blockStart - preBase) : 0;
 
@@ -1091,12 +1488,9 @@ function optimizeBlock(data, same, blockStart, blockEnd, maxChain, numIters, ini
   const bestLLFreq = new Int32Array(286);
   const bestDFreq = new Int32Array(30);
 
-  let bestTotalBits = Infinity;
-  let bestSyms = null;
-  let bestDists = null;
-  let bestCount = 0;
+  const btSyms = new Uint16Array(B);
+  const btDists = new Uint16Array(B);
 
-  // Evaluate pure-literal (Huffman-only) baseline for this block (huge win on smooth photo/gradient blocks!)
   const litOnlyFreq = new Int32Array(286);
   for (let i = 0; i < B; i++) litOnlyFreq[data[blockStart + i]]++;
   litOnlyFreq[256] = 1;
@@ -1105,266 +1499,290 @@ function optimizeBlock(data, same, blockStart, blockEnd, maxChain, numIters, ini
   const allLitFix = evalFixedBlockDataBits(litOnlyFreq, zeroDFreq);
   const allLitBits = allLitDyn < allLitFix ? allLitDyn : allLitFix;
 
-  // Compare pure-literal baseline against true greedy total bits (including extra bits!) to choose optimal warm-start!
-  let useLitStart = !initFreq;
+  let primaryLitStart = !initFreq;
+  let gBitsPerByte = 0.0;
   if (initFreq) {
     const gDyn = evalDynamicBlockFast(initFreq.ll, initFreq.dd) + (initFreq.extra || 0);
-    if (allLitBits <= gDyn * 1.12) useLitStart = true;
+    gBitsPerByte = gDyn / Math.max(1, B);
+    if (allLitBits <= gDyn * 1.12) primaryLitStart = true;
   }
 
-  // Record pure-literal solution immediately as a guaranteed baseline
-  bestTotalBits = allLitBits;
+  let bestTotalBits = allLitBits;
+  let bestSyms = null;
+  let bestDists = null;
+  let bestCount = B;
   bestLLFreq.set(litOnlyFreq);
   bestDFreq.fill(0);
-  bestCount = B;
-  // Lazily materialize pure-literal arrays only if Viterbi never beats allLitBits!
   let bestIsPureLit = true;
 
-  if (useLitStart) {
-    const logB = Math.log2(Math.max(2, B + 1));
-    for (let s = 0; s < 256; s++) {
-      const f = litOnlyFreq[s];
-      litCost[s] = f > 0 ? Math.min(15, logB - Math.log2(f)) : Math.min(18, logB + 1.0);
-    }
-    for (let l = 3; l <= 258; l++) {
-      lenCost[l] = 12.5 + LEN_TO_EXTRA[l];
-    }
-    for (let s = 0; s < 30; s++) {
-      distSymCost[s] = 4.5 + DIST_EXTRA_BITS[s];
-    }
-  } else {
-    // Detect photo/residual-heavy blocks (high bits/byte where greedy LZ77 over-emits 3-5 byte matches):
-    // initialize short lengths (3..5) near missLL (Z_FILTERED-style) so Viterbi hits the photo optimum in 5-6 iters!
-    const gBitsPerByte = (evalDynamicBlockFast(initFreq.ll, initFreq.dd) + (initFreq.extra || 0)) / Math.max(1, B);
-    const killShort = gBitsPerByte > 0.60;
-    const shortDamp = killShort ? 0.0 : gBitsPerByte > 0.30 ? 0.25 : 1.0;
-
-    let llSum = 0;
-    for (let s = 0; s < 286; s++) {
-      const w = (s >= 257 && s <= 259) ? initFreq.ll[s] * shortDamp : initFreq.ll[s];
-      llSum += w;
-    }
-    let dSum = 0;
-    for (let s = 0; s < 30; s++) dSum += initFreq.dd[s];
-    const logLL = Math.log2(Math.max(2, llSum));
-    const logD = Math.log2(Math.max(2, dSum));
-    const missLL = Math.min(18, logLL + 1.0);
-    const missD = Math.min(18, logD + 1.0);
-    for (let s = 0; s < 256; s++) {
-      const f = initFreq.ll[s];
-      litCost[s] = f > 0 ? Math.min(15, logLL - Math.log2(f)) : missLL;
-    }
-    for (let l = 3; l <= 258; l++) {
-      const sym = LEN_TO_SYM[l];
-      const f = (sym >= 257 && sym <= 259) ? initFreq.ll[sym] * shortDamp : initFreq.ll[sym];
-      lenCost[l] = (f > 0 ? Math.min(15, logLL - Math.log2(f)) : missLL) + LEN_TO_EXTRA[l];
-    }
-    for (let s = 0; s < 30; s++) {
-      const f = initFreq.dd[s];
-      distSymCost[s] = (f > 0 ? Math.min(15, logD - Math.log2(f)) : missD) + DIST_EXTRA_BITS[s];
-    }
-  }
-
-  const btSyms = new Uint16Array(B);
-  const btDists = new Uint16Array(B);
-
-  let rngState = (0x9e3779b9 ^ (B * 2654435761) ^ blockStart) >>> 0;
-  if (rngState === 0) rngState = 1;
-  const nextRand = () => {
-    rngState ^= rngState << 13;
-    rngState ^= rngState >>> 17;
-    rngState ^= rngState << 5;
-    return rngState >>> 0;
-  };
-
-  let lastExactBits = Infinity;
-  let noImproveCount = 0;
-  let stallCount = 0;
-
-  for (let iter = 0; iter < numIters; iter++) {
-    dpCost.fill(1e30);
-    dpCost[0] = 0;
-    const compact = data.length <= 1200000;
-    const lowSpan = compact ? 6 : 4;
-    const hiSpan = compact ? 4 : 3;
-    const fullLim = compact ? (iter === numIters - 1 && !preMatches ? 32 : 18) : 16;
-
-    for (let i = 0; i < B; i++) {
-      const baseC = dpCost[i];
-      if (baseC >= 1e29) continue;
-
-      const mi = baseShift + i;
-      const startM = mOff[mi];
-      const endM = mOff[mi + 1];
-
-      if (endM === startM + 1 && mLen[startM] === 258 && mDist[startM] <= 4 && i + 258 <= B && i > 0) {
-        const pS = mOff[mi - 1], nS = mOff[mi + 1], nE = mOff[mi + 2];
-        if (startM === pS + 1 && mLen[pS] === 258 && mDist[pS] <= 4 && nE === nS + 1 && mLen[nS] === 258 && mDist[nS] <= 4) {
-          const c258 = baseC + lenCost[258] + distSymCost[mDistSym[startM]];
-          if (c258 < dpCost[i + 258]) { dpCost[i + 258] = c258; pathLen[i + 258] = 258; pathDist[i + 258] = mDist[startM]; }
-          continue;
-        }
+  const initModel = (useLit, dampOverride) => {
+    if (useLit) {
+      const logB = Math.log2(Math.max(2, B + 1));
+      for (let s = 0; s < 256; s++) {
+        const f = litOnlyFreq[s];
+        litCost[s] = f > 0 ? Math.min(15, logB - Math.log2(f)) : Math.min(18, logB + 1.0);
       }
-
-      const cLit = baseC + litCost[data[blockStart + i]];
-      if (cLit < dpCost[i + 1]) { dpCost[i + 1] = cLit; pathLen[i + 1] = 1; pathDist[i + 1] = 0; }
-
-      if (!compact && endM === startM + 1 && mLen[startM] === 258 && i + 258 <= B && i > 0) {
-        const pS = mOff[mi - 1], nS = mOff[mi + 1], nE = mOff[mi + 2];
-        if (startM === pS + 1 && mLen[pS] === 258 && nE === nS + 1 && mLen[nS] === 258) {
-          const c258 = baseC + lenCost[258] + distSymCost[mDistSym[startM]];
-          if (c258 < dpCost[i + 258]) { dpCost[i + 258] = c258; pathLen[i + 258] = 258; pathDist[i + 258] = mDist[startM]; }
-          continue;
-        }
-      }
-
-      let prevL = 2;
-      for (let k = startM; k < endM; k++) {
-        const ml = mLen[k], md = mDist[k], dc = baseC + distSymCost[mDistSym[k]];
-        const maxL = i + ml <= B ? ml : B - i;
-        if (maxL <= fullLim || maxL - prevL <= lowSpan + hiSpan) {
-          for (let l = prevL + 1; l <= maxL; l++) {
-            const c = dc + lenCost[l];
-            if (c < dpCost[i + l]) { dpCost[i + l] = c; pathLen[i + l] = l; pathDist[i + l] = md; }
-          }
-        } else {
-          const lowEnd = prevL + lowSpan < maxL ? prevL + lowSpan : maxL;
-          for (let l = prevL + 1; l <= lowEnd; l++) {
-            const c = dc + lenCost[l];
-            if (c < dpCost[i + l]) { dpCost[i + l] = c; pathLen[i + l] = l; pathDist[i + l] = md; }
-          }
-          const hiStart = maxL - hiSpan > lowEnd ? maxL - hiSpan : lowEnd + 1;
-          for (let bIdx = 0; bIdx < 8; bIdx++) {
-            const bl = SPARSE_BOUNDS[bIdx];
-            if (bl > lowEnd && bl < hiStart) {
-              const c = dc + lenCost[bl];
-              if (c < dpCost[i + bl]) { dpCost[i + bl] = c; pathLen[i + bl] = bl; pathDist[i + bl] = md; }
-            }
-          }
-          for (let l = hiStart; l <= maxL; l++) {
-            const c = dc + lenCost[l];
-            if (c < dpCost[i + l]) { dpCost[i + l] = c; pathLen[i + l] = l; pathDist[i + l] = md; }
-          }
-        }
-        prevL = ml;
-      }
-    }
-
-    let count = 0;
-    let pos = B;
-    while (pos > 0) {
-      const l = pathLen[pos];
-      const d = pathDist[pos];
-      btSyms[count] = d === 0 ? data[blockStart + pos - 1] : 256 + l;
-      btDists[count] = d;
-      count++;
-      pos -= l;
-    }
-
-    llFreq.fill(0);
-    dFreq.fill(0);
-    llFreq[256] = 1;
-    let extraBits = 0;
-
-    for (let k = 0, r = count - 1; k < r; k++, r--) {
-      const ts = btSyms[k]; btSyms[k] = btSyms[r]; btSyms[r] = ts;
-      const td = btDists[k]; btDists[k] = btDists[r]; btDists[r] = td;
-    }
-    for (let k = 0; k < count; k++) {
-      const s = btSyms[k];
-      if (s < 256) {
-        llFreq[s]++;
-      } else {
-        const len = s - 256;
-        const ds = distSym(btDists[k]);
-        llFreq[LEN_TO_SYM[len]]++;
-        dFreq[ds]++;
-        extraBits += LEN_TO_EXTRA[len] + DIST_EXTRA_BITS[ds];
-      }
-    }
-
-    const dynBits = evalDynamicBlock(llFreq, dFreq, false) + extraBits;
-    const fixBits = evalFixedBlockDataBits(llFreq, dFreq) + extraBits;
-    const exactBits = dynBits < fixBits ? dynBits : fixBits;
-
-    if (exactBits < bestTotalBits) {
-      bestTotalBits = exactBits;
-      bestSyms = btSyms.slice(0, count);
-      bestDists = btDists.slice(0, count);
-      bestCount = count;
-      bestLLFreq.set(llFreq);
-      bestDFreq.set(dFreq);
-      bestIsPureLit = false;
-      noImproveCount = 0;
+      for (let l = 3; l <= 258; l++) lenCost[l] = 12.0 + LEN_TO_EXTRA[l];
+      for (let s = 0; s < 30; s++) distSymCost[s] = 4.5 + DIST_EXTRA_BITS[s];
     } else {
-      noImproveCount++;
-    }
-
-    if (iter === numIters - 1) break;
-    // Deterministic early exit when converged (after exact integer-length polish too!)
-    if (noImproveCount >= 3 && iter >= 4) break;
-
-    const improvedThisIter = exactBits < lastExactBits;
-    if (!improvedThisIter) stallCount++;
-    else stallCount = 0;
-    lastExactBits = exactBits;
-
-    // Direct fast update while improving (blend=1.0 on iter 0..3 or while strictly improving!),
-    // damp with 0.5 only when oscillating! Zero-count symbols drop immediately to prevent photo-block lag!
-    const blend = (iter <= 3 || improvedThisIter) ? 1.0 : 0.5;
-    let llSum = 0;
-    let dSum = 0;
-    for (let s = 0; s < 286; s++) {
-      const cur = llFreq[s];
-      let f = (iter === 0 || cur === 0) ? cur : (1 - blend) * prevLLFreq[s] + blend * cur;
-      if (stallCount >= 2 && iter >= 4 && f > 0 && (nextRand() & 15) === 0) {
-        const alt = bestLLFreq[nextRand() % 286];
-        f = alt > 0 ? (alt * 0.5 + f * 0.5) : f * 0.85;
-      }
-      prevLLFreq[s] = f;
-      llSum += f;
-    }
-    for (let s = 0; s < 30; s++) {
-      const cur = dFreq[s];
-      let f = (iter === 0 || cur === 0) ? cur : (1 - blend) * prevDFreq[s] + blend * cur;
-      if (stallCount >= 2 && iter >= 4 && f > 0 && (nextRand() & 15) === 0) {
-        const alt = bestDFreq[nextRand() % 30];
-        f = alt > 0 ? (alt * 0.5 + f * 0.5) : f * 0.85;
-      }
-      prevDFreq[s] = f;
-      dSum += f;
-    }
-
-    // Use exact Package-Merge integer bit lengths on final 2 updates (or when stalling after iter 4)!
-    if ((iter >= numIters - 3 || noImproveCount === 2) && numIters >= 4) {
-      const exactLL = computeBitLengths(bestLLFreq, 286, 15);
-      const exactD = computeBitLengths(bestDFreq, 30, 15);
-      const invLL = Math.min(18, Math.log2(Math.max(2, llSum)) + 1.0);
-      const invD = Math.min(18, Math.log2(Math.max(2, dSum)) + 1.0);
-      for (let s = 0; s < 256; s++) litCost[s] = exactLL[s] > 0 ? exactLL[s] : invLL;
-      for (let l = 3; l <= 258; l++) {
-        const sym = LEN_TO_SYM[l];
-        lenCost[l] = (exactLL[sym] > 0 ? exactLL[sym] : invLL) + LEN_TO_EXTRA[l];
-      }
-      for (let s = 0; s < 30; s++) distSymCost[s] = (exactD[s] > 0 ? exactD[s] : invD) + DIST_EXTRA_BITS[s];
-    } else {
+      const shortDamp = dampOverride >= 0 ? dampOverride : (gBitsPerByte > 0.60 ? 0.0 : gBitsPerByte > 0.30 ? 0.25 : 1.0);
+      let llSum = 0;
+      for (let s = 0; s < 286; s++) llSum += (s >= 257 && s <= 259) ? initFreq.ll[s] * shortDamp : initFreq.ll[s];
+      let dSum = 0;
+      for (let s = 0; s < 30; s++) dSum += initFreq.dd[s];
       const logLL = Math.log2(Math.max(2, llSum));
       const logD = Math.log2(Math.max(2, dSum));
       const missLL = Math.min(18, logLL + 1.0);
       const missD = Math.min(18, logD + 1.0);
       for (let s = 0; s < 256; s++) {
-        const f = prevLLFreq[s];
+        const f = initFreq.ll[s];
         litCost[s] = f > 0 ? Math.min(15, logLL - Math.log2(f)) : missLL;
       }
       for (let l = 3; l <= 258; l++) {
         const sym = LEN_TO_SYM[l];
-        const f = prevLLFreq[sym];
+        const f = (sym >= 257 && sym <= 259) ? initFreq.ll[sym] * shortDamp : initFreq.ll[sym];
         lenCost[l] = (f > 0 ? Math.min(15, logLL - Math.log2(f)) : missLL) + LEN_TO_EXTRA[l];
       }
       for (let s = 0; s < 30; s++) {
-        const f = prevDFreq[s];
+        const f = initFreq.dd[s];
         distSymCost[s] = (f > 0 ? Math.min(15, logD - Math.log2(f)) : missD) + DIST_EXTRA_BITS[s];
       }
+    }
+  };
+
+  const compact = data.length <= 1200000;
+  const canExact258 = allowExact258 && !preMatches && compact && B <= 350000;
+  const runBasin = (basinIdx, basinIters, useLit, dampOverride) => {
+    initModel(useLit, dampOverride);
+    let rngState = (0x9e3779b9 ^ (B * 2654435761) ^ blockStart ^ (basinIdx * 0x85ebca6b)) >>> 0;
+    if (rngState === 0) rngState = 1;
+    const nextRand = () => {
+      rngState ^= rngState << 13;
+      rngState ^= rngState >>> 17;
+      rngState ^= rngState << 5;
+      return rngState >>> 0;
+    };
+
+    const basinBestLL = new Int32Array(286);
+    const basinBestD = new Int32Array(30);
+    let basinBestBits = Infinity;
+    let lastExactBits = Infinity;
+    let noImproveCount = 0;
+    let stallCount = 0;
+    let didExactPolish = false;
+
+    for (let iter = 0; iter < basinIters; iter++) {
+      dpCost.fill(1e30);
+      dpCost[0] = 0;
+      const isFinalPolish = basinIdx === 0 && canExact258 && !didExactPolish
+        && (iter === basinIters - 1 || (noImproveCount === 2 && iter >= 4));
+      if (isFinalPolish) didExactPolish = true;
+      const isPhoto = maxDepth <= 28;
+      const lowSpan = isPhoto ? 2 : compact ? 6 : 4;
+      const hiSpan = isPhoto ? 2 : compact ? 4 : 3;
+      const fullLim = isFinalPolish ? 258 : isPhoto ? 10 : compact ? 24 : 16;
+
+      for (let i = 0; i < B; i++) {
+        const baseC = dpCost[i];
+        if (baseC >= 1e29) continue;
+
+        const mi = baseShift + i;
+        const startM = mOff[mi];
+        const endM = mOff[mi + 1];
+
+        if (endM === startM + 1 && mLen[startM] === 258 && mDist[startM] <= 4 && i + 258 <= B && i > 0) {
+          const pS = mOff[mi - 1], nS = mOff[mi + 1], nE = mOff[mi + 2];
+          if (startM === pS + 1 && mLen[pS] === 258 && mDist[pS] <= 4 && nE === nS + 1 && mLen[nS] === 258 && mDist[nS] <= 4) {
+            const c258 = baseC + lenCost[258] + distSymCost[mDistSym[startM]];
+            if (c258 < dpCost[i + 258]) { dpCost[i + 258] = c258; pathLen[i + 258] = 258; pathDist[i + 258] = mDist[startM]; }
+            continue;
+          }
+        }
+
+        const cLit = baseC + litCost[data[blockStart + i]];
+        if (cLit < dpCost[i + 1]) { dpCost[i + 1] = cLit; pathLen[i + 1] = 1; pathDist[i + 1] = 0; }
+
+        // Skip interior of any sustained 258-byte single-Pareto match (even for compact images!)
+        if (endM === startM + 1 && mLen[startM] === 258 && i + 258 <= B && i > 0) {
+          const pS = mOff[mi - 1], nS = mOff[mi + 1], nE = mOff[mi + 2];
+          if (startM === pS + 1 && mLen[pS] === 258 && mDist[pS] === mDist[startM]
+              && nE === nS + 1 && mLen[nS] === 258 && mDist[nS] === mDist[startM]) {
+            const c258 = baseC + lenCost[258] + distSymCost[mDistSym[startM]];
+            if (c258 < dpCost[i + 258]) { dpCost[i + 258] = c258; pathLen[i + 258] = 258; pathDist[i + 258] = mDist[startM]; }
+            continue;
+          }
+        }
+
+        let prevL = 2;
+        for (let k = startM; k < endM; k++) {
+          const ml = mLen[k], md = mDist[k], dc = baseC + distSymCost[mDistSym[k]];
+          const maxL = i + ml <= B ? ml : B - i;
+          // Inside Exact-258 polish, avoid O(258) inner loop on interior 258-byte matches!
+          const effLim = (isFinalPolish && maxL === 258 && i > 0 && i + 258 < B
+            && mOff[mi] > mOff[mi - 1] && mLen[mOff[mi] - 1] === 258 && mDist[mOff[mi] - 1] === md
+            && mOff[mi + 2] > mOff[mi + 1] && mLen[mOff[mi + 2] - 1] === 258 && mDist[mOff[mi + 2] - 1] === md)
+            ? 24 : fullLim;
+          if (maxL <= effLim || maxL - prevL <= lowSpan + hiSpan) {
+            for (let l = prevL + 1; l <= maxL; l++) {
+              const c = dc + lenCost[l];
+              if (c < dpCost[i + l]) { dpCost[i + l] = c; pathLen[i + l] = l; pathDist[i + l] = md; }
+            }
+          } else {
+            const lowEnd = prevL + lowSpan < maxL ? prevL + lowSpan : maxL;
+            for (let l = prevL + 1; l <= lowEnd; l++) {
+              const c = dc + lenCost[l];
+              if (c < dpCost[i + l]) { dpCost[i + l] = c; pathLen[i + l] = l; pathDist[i + l] = md; }
+            }
+            const hiStart = maxL - hiSpan > lowEnd ? maxL - hiSpan : lowEnd + 1;
+            for (let bIdx = 0; bIdx < 8; bIdx++) {
+              const bl = LEN_BREAKPOINTS[bIdx];
+              if (bl >= hiStart) break;
+              if (bl > lowEnd) {
+                const c = dc + lenCost[bl];
+                if (c < dpCost[i + bl]) { dpCost[i + bl] = c; pathLen[i + bl] = bl; pathDist[i + bl] = md; }
+              }
+            }
+            for (let l = hiStart; l <= maxL; l++) {
+              const c = dc + lenCost[l];
+              if (c < dpCost[i + l]) { dpCost[i + l] = c; pathLen[i + l] = l; pathDist[i + l] = md; }
+            }
+          }
+          prevL = ml;
+        }
+      }
+
+      let count = 0;
+      let pos = B;
+      while (pos > 0) {
+        const l = pathLen[pos];
+        const d = pathDist[pos];
+        btSyms[count] = d === 0 ? data[blockStart + pos - 1] : 256 + l;
+        btDists[count] = d;
+        count++;
+        pos -= l;
+      }
+
+      llFreq.fill(0);
+      dFreq.fill(0);
+      llFreq[256] = 1;
+      let extraBits = 0;
+
+      for (let k = 0, r = count - 1; k < r; k++, r--) {
+        const ts = btSyms[k]; btSyms[k] = btSyms[r]; btSyms[r] = ts;
+        const td = btDists[k]; btDists[k] = btDists[r]; btDists[r] = td;
+      }
+      for (let k = 0; k < count; k++) {
+        const s = btSyms[k];
+        if (s < 256) {
+          llFreq[s]++;
+        } else {
+          const len = s - 256;
+          const ds = distSym(btDists[k]);
+          llFreq[LEN_TO_SYM[len]]++;
+          dFreq[ds]++;
+          extraBits += LEN_TO_EXTRA[len] + DIST_EXTRA_BITS[ds];
+        }
+      }
+
+      const dynBits = (compact || iter >= basinIters - 2 ? evalDynamicBlock(llFreq, dFreq, false) : evalDynamicBlockFast(llFreq, dFreq)) + extraBits;
+      const fixBits = evalFixedBlockDataBits(llFreq, dFreq) + extraBits;
+      const exactBits = dynBits < fixBits ? dynBits : fixBits;
+
+      if (exactBits < basinBestBits) {
+        basinBestBits = exactBits;
+        basinBestLL.set(llFreq);
+        basinBestD.set(dFreq);
+        noImproveCount = 0;
+      } else {
+        noImproveCount++;
+      }
+
+      if (exactBits < bestTotalBits) {
+        bestTotalBits = exactBits;
+        bestSyms = btSyms.slice(0, count);
+        bestDists = btDists.slice(0, count);
+        bestCount = count;
+        bestLLFreq.set(llFreq);
+        bestDFreq.set(dFreq);
+        bestIsPureLit = false;
+      }
+
+      if (iter === basinIters - 1) break;
+      if (noImproveCount >= 3 && iter >= 4) break;
+
+      const improvedThisIter = exactBits < lastExactBits;
+      if (!improvedThisIter) stallCount++;
+      else stallCount = 0;
+      lastExactBits = exactBits;
+
+      const blend = (iter <= 3 || improvedThisIter) ? 1.0 : 0.5;
+      let llSum = 0;
+      let dSum = 0;
+      for (let s = 0; s < 286; s++) {
+        const cur = llFreq[s];
+        let f = (iter === 0 || cur === 0) ? cur : (1 - blend) * prevLLFreq[s] + blend * cur;
+        if (stallCount >= 2 && iter >= 4 && f > 0 && (nextRand() & 15) === 0) {
+          const alt = basinBestLL[nextRand() % 286];
+          f = alt > 0 ? (alt * 0.5 + f * 0.5) : f * 0.85;
+        }
+        prevLLFreq[s] = f;
+        llSum += f;
+      }
+      for (let s = 0; s < 30; s++) {
+        const cur = dFreq[s];
+        let f = (iter === 0 || cur === 0) ? cur : (1 - blend) * prevDFreq[s] + blend * cur;
+        if (stallCount >= 2 && iter >= 4 && f > 0 && (nextRand() & 15) === 0) {
+          const alt = basinBestD[nextRand() % 30];
+          f = alt > 0 ? (alt * 0.5 + f * 0.5) : f * 0.85;
+        }
+        prevDFreq[s] = f;
+        dSum += f;
+      }
+
+      if ((iter >= basinIters - 2 || noImproveCount === 2) && basinIters >= 4) {
+        const exactLL = computeBitLengths(basinBestLL, 286, 15);
+        const exactD = computeBitLengths(basinBestD, 30, 15);
+        const invLL = Math.min(18, Math.log2(Math.max(2, llSum)) + 1.0);
+        const invD = Math.min(18, Math.log2(Math.max(2, dSum)) + 1.0);
+        for (let s = 0; s < 256; s++) litCost[s] = exactLL[s] > 0 ? exactLL[s] : invLL;
+        for (let l = 3; l <= 258; l++) {
+          const sym = LEN_TO_SYM[l];
+          lenCost[l] = (exactLL[sym] > 0 ? exactLL[sym] : invLL) + LEN_TO_EXTRA[l];
+        }
+        for (let s = 0; s < 30; s++) distSymCost[s] = (exactD[s] > 0 ? exactD[s] : invD) + DIST_EXTRA_BITS[s];
+      } else {
+        const logLL = Math.log2(Math.max(2, llSum));
+        const logD = Math.log2(Math.max(2, dSum));
+        const missLL = Math.min(18, logLL + 1.0);
+        const missD = Math.min(18, logD + 1.0);
+        for (let s = 0; s < 256; s++) {
+          const f = prevLLFreq[s];
+          litCost[s] = f > 0 ? Math.min(15, logLL - Math.log2(f)) : missLL;
+        }
+        for (let l = 3; l <= 258; l++) {
+          const sym = LEN_TO_SYM[l];
+          const f = prevLLFreq[sym];
+          lenCost[l] = (f > 0 ? Math.min(15, logLL - Math.log2(f)) : missLL) + LEN_TO_EXTRA[l];
+        }
+        for (let s = 0; s < 30; s++) {
+          const f = prevDFreq[s];
+          distSymCost[s] = (f > 0 ? Math.min(15, logD - Math.log2(f)) : missD) + DIST_EXTRA_BITS[s];
+        }
+      }
+    }
+  };
+
+  // Basin 1: primary empirical / literal warm-start
+  runBasin(0, numIters, primaryLitStart, -1);
+
+  // Basin 2: opposite warm-start on same precomputed BT3 match pool (targets compact & crossover blocks)
+  if (!preMatches && B >= 8192 && numIters >= 6 && allowExact258 && (bestTotalBits / B) > 0.30
+      && (compact || (B <= 180000 && gBitsPerByte >= 0.35 && gBitsPerByte <= 1.25))) {
+    const altIters = Math.min(numIters, 4);
+    if (primaryLitStart && initFreq) {
+      runBasin(1, altIters, false, 0.25);
+    } else if (!primaryLitStart) {
+      runBasin(1, altIters, true, -1);
     }
   }
 
@@ -1576,20 +1994,23 @@ function tryMergeAdjacentBlocks(blocks) {
 export function optimalDeflateZlib(data, opts = {}) {
   const numIters = opts.numIters ?? 8;
   const maxChain = opts.maxChain ?? 64;
-  const maxBlocks = opts.maxBlocks ?? 15;
-  const fastChain = opts.fastChain ?? Math.min(maxChain, 16);
+  const maxBlocks = opts.maxBlocks ?? 32;
+  const fastChain = opts.fastChain ?? Math.min(maxChain, 24);
   const allowReOpt = opts.allowReOpt !== false;
+  const rowSize = opts.rowSize ?? 0;
+  const bpp = opts.bpp ?? 0;
 
   const same = computeSameFull(data);
+  const sameP = computeSamePeriodic(data, bpp);
   const splitRes = (maxBlocks <= 1 || data.length < 8192)
     ? { boundaries: [0, data.length], initFreqs: [null] }
-    : splitBlocks(data, same, maxBlocks, fastChain);
+    : splitBlocks(data, same, sameP, rowSize, bpp, maxBlocks, fastChain);
   const boundaries = splitRes.boundaries;
   const initFreqs = splitRes.initFreqs;
 
   const blocks = [];
   for (let i = 0; i < boundaries.length - 1; i++) {
-    const blk = optimizeBlock(data, same, boundaries[i], boundaries[i + 1], maxChain, numIters, initFreqs[i] || null);
+    const blk = optimizeBlock(data, same, sameP, rowSize, bpp, boundaries[i], boundaries[i + 1], maxChain, numIters, initFreqs[i] || null, null, 0, allowReOpt, i === 0);
     const subBlocks = refineSplitOptimizedBlock(blk, 4);
     if (subBlocks.length > 1) {
       let subSum = 0;
@@ -1598,7 +2019,7 @@ export function optimalDeflateZlib(data, opts = {}) {
       for (let j = 0; j < subBlocks.length; j++) {
         const sb = subBlocks[j];
         if (doReOpt) {
-          const reOpt = optimizeBlock(data, same, sb.start, sb.end, maxChain, 3, { ll: sb.llFreq, dd: sb.dFreq, extra: 0 }, blk.matches, blk.start);
+          const reOpt = optimizeBlock(data, same, sameP, rowSize, bpp, sb.start, sb.end, maxChain, 3, { ll: sb.llFreq, dd: sb.dFreq, extra: 0 }, blk.matches, blk.start, false, false);
           blocks.push(reOpt.bits < sb.bits ? reOpt : sb);
         } else {
           blocks.push(sb);
